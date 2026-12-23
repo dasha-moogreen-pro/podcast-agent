@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 import tempfile
+import time
 from io import BytesIO
 from pathlib import Path
 from urllib.parse import urlparse
@@ -19,6 +20,7 @@ from docx.shared import Cm, Pt
 from flask import Flask, jsonify, render_template, request, send_file
 from openai import OpenAI
 from yt_dlp import YoutubeDL
+from jobs import JobStore, JobBusy, JobConflict
 
 app = Flask(__name__)
 
@@ -110,47 +112,108 @@ def direct_mave_audio_url(url: str) -> str | None:
     return f"https://cdn.mave.digital/{match.group(0)}"
 
 
+# Bound input well below the free Render instance's 2 GB temporary disk.
+MAX_SOURCE_BYTES = 320 * 1024 * 1024
+MAX_WORK_BYTES = 600 * 1024 * 1024
+MAX_DURATION_SECONDS = 6 * 60 * 60
+SIZE_ERROR = "Выпуск слишком большой для бесплатного сервиса. Пришли прямую ссылку на аудио или более компактную версию."
+
+
+class SourceTooLarge(RuntimeError):
+    pass
+
+
+def check_size(size: int | float | None) -> None:
+    if size is not None and size > MAX_SOURCE_BYTES:
+        raise SourceTooLarge(SIZE_ERROR)
+
+
 def download_direct_audio(url: str, directory: Path) -> Path:
     target = directory / "source.mp3"
-    response = requests.get(url, timeout=120, stream=True)
-    response.raise_for_status()
-    with target.open("wb") as stream:
-        for chunk in response.iter_content(1024 * 1024):
-            stream.write(chunk)
+    with requests.get(url, timeout=(15, 60), stream=True) as response:
+        response.raise_for_status()
+        length = response.headers.get("Content-Length")
+        if length and length.isdigit():
+            check_size(int(length))
+        written = 0
+        with target.open("wb") as stream:
+            for chunk in response.iter_content(1024 * 1024):
+                written += len(chunk)
+                check_size(written)
+                stream.write(chunk)
     return target
 
 
 def download_audio(url: str, directory: Path) -> Path:
-    """Use yt-dlp for YouTube and podcast pages; direct audio URLs get a safe fallback."""
+    """Prefer audio only; if unavailable use one low-quality, size-bounded AV stream."""
     mave_audio = direct_mave_audio_url(url)
     if mave_audio:
         return download_direct_audio(mave_audio, directory)
+    if re.search(r"\.(mp3|m4a|wav|webm)(?:$|[?&])", url, re.I):
+        return download_direct_audio(url, directory)
     output = str(directory / "source.%(ext)s")
+    oversized = False
+    last_check = 0.0
+
+    def guard(progress):
+        nonlocal oversized, last_check
+        try:
+            for key in ("downloaded_bytes", "total_bytes", "total_bytes_estimate"):
+                check_size(progress.get(key))
+            now = time.monotonic()
+            if now - last_check > 1:
+                last_check = now
+                check_size(sum(f.stat().st_size for f in directory.iterdir() if f.is_file()))
+        except SourceTooLarge:
+            oversized = True
+            raise
+
+    def duration_filter(info, *, incomplete=False):
+        if (info.get("duration") or 0) > MAX_DURATION_SECONDS:
+            return "Выпуск длиннее шести часов; пришли отдельные части."
+        return None
+
     options = {
         "outtmpl": output,
-        "format": "bestaudio/best",
+        "format": "bestaudio[abr<=128]/worstaudio/worst[height<=360][acodec!=none]/worst[acodec!=none]",
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
         "socket_timeout": 60,
+        "retries": 2,
+        "fragment_retries": 2,
+        "max_filesize": MAX_SOURCE_BYTES,
+        "progress_hooks": [guard],
+        "match_filter": duration_filter,
     }
     try:
         with YoutubeDL(options) as ydl:
             info = ydl.extract_info(url, download=True)
+            if info is None:
+                raise RuntimeError("Площадка не отдала подходящий аудиопоток.")
             requested = info.get("requested_downloads", [])
-            if requested and requested[0].get("filepath"):
-                return Path(requested[0]["filepath"])
+            for item in requested or [info]:
+                check_size(item.get("filesize") or item.get("filesize_approx"))
+                if item.get("filepath"):
+                    path = Path(item["filepath"])
+                    if path.is_file() and path.parent == directory and path.stat().st_size > 0:
+                        check_size(path.stat().st_size)
+                        return path
+    except SourceTooLarge:
+        raise
     except Exception as extraction_error:
-        # Some podcast hosts expose a direct MP3 link; downloading it is a valid fallback.
-        if re.search(r"\.(mp3|m4a|wav|webm)(?:$|[?&])", url, re.I):
-            return download_direct_audio(url, directory)
+        if oversized:
+            raise SourceTooLarge(SIZE_ERROR) from extraction_error
         raise RuntimeError(
-            "Не удалось получить аудио по этой ссылке. Пришли прямую ссылку на выпуск "
-            "или попробуй зеркало (YouTube/Spotify)."
+            "Не удалось получить аудио по этой ссылке. Площадка могла ограничить доступ; "
+            "попробуй прямую ссылку на аудио или официальное зеркало."
         ) from extraction_error
-    files = list(directory.glob("source.*"))
-    if not files:
-        raise RuntimeError("Площадка не отдала аудиофайл.")
+    files = [f for f in directory.glob("source.*") if f.is_file()
+             and not f.name.endswith((".part", ".ytdl", ".temp"))
+             and ".part-" not in f.name and f.stat().st_size > 0]
+    if len(files) != 1:
+        raise RuntimeError("Площадка не отдала полный подходящий файл; попробуй аудиоссылку.")
+    check_size(files[0].stat().st_size)
     return files[0]
 
 
@@ -162,21 +225,38 @@ def split_for_transcription(audio_path: Path, directory: Path) -> list[Path]:
         "-ac", "1", "-ar", "16000", "-b:a", "48k", "-f", "segment",
         "-segment_time", "600", "-reset_timestamps", "1", str(output),
     ]
-    completed = subprocess.run(
-        command, capture_output=True, text=True, timeout=600, check=False
-    )
-    if completed.returncode:
-        raise RuntimeError("Не удалось подготовить аудио к расшифровке.")
+    # Monitor actual work files, including audio chunks; abort before filling /tmp.
+    command[1:1] = ["-loglevel", "error", "-nostdin"]
+    with subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
+        deadline = time.monotonic() + 600
+        try:
+            while process.poll() is None:
+                size = sum(f.stat().st_size for f in directory.iterdir() if f.is_file())
+                if size > MAX_WORK_BYTES or len(list(directory.glob("part-*.mp3"))) > 36:
+                    raise SourceTooLarge(SIZE_ERROR)
+                if time.monotonic() > deadline:
+                    raise RuntimeError("Подготовка аудио заняла слишком много времени.")
+                time.sleep(0.5)
+            if process.returncode:
+                raise RuntimeError("Не удалось подготовить аудио к расшифровке.")
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
     parts = sorted(directory.glob("part-*.mp3"))
+    if len(parts) > 36 or sum(f.stat().st_size for f in directory.iterdir() if f.is_file()) > MAX_WORK_BYTES:
+        raise SourceTooLarge(SIZE_ERROR)
     if not parts:
         raise RuntimeError("Не удалось выделить звук из выпуска.")
     return parts
 
 
-def transcribe(audio_path: Path, directory: Path) -> str:
+def transcribe(audio_path: Path, directory: Path, progress=lambda message: None) -> str:
     client = OpenAI()
     transcript_parts = []
-    for number, part in enumerate(split_for_transcription(audio_path, directory), start=1):
+    parts = split_for_transcription(audio_path, directory)
+    for number, part in enumerate(parts, start=1):
+        progress(f"Расшифровываю часть {number} из {len(parts)}…")
         with part.open("rb") as audio:
             result = client.audio.transcriptions.create(
                 model="gpt-transcribe", file=audio, language="ru",
@@ -298,21 +378,48 @@ def home():
     return render_template("index.html")
 
 
+def process_episode(url: str, progress) -> str:
+    with tempfile.TemporaryDirectory(prefix="podcast-audio-") as temp:
+        progress("Получаю аудио…")
+        audio = download_audio(url, Path(temp))
+        progress("Подготавливаю звук…")
+        transcript = transcribe(audio, Path(temp), progress)
+        progress("Формирую разбор…")
+        result = make_brief(transcript, title_from_url(url))
+        return render_brief_markdown(result)
+
+
+jobs = JobStore(Path(os.environ.get("PODCAST_JOB_DIR", "/tmp/podcast-jobs")), process_episode)
+
+
 @app.post("/api/brief")
 def brief():
-    url = (request.json or {}).get("url", "").strip()
-    if not url.startswith(("https://", "http://")):
+    data = request.get_json(silent=True) or {}
+    url = data.get("url", "")
+    job_id = data.get("job_id", "")
+    if not isinstance(url, str) or not url.strip().startswith(("https://", "http://")):
         return jsonify(error="Вставь полную публичную ссылку на эпизод."), 400
+    if not jobs.valid_id(job_id):
+        return jsonify(error="Некорректный идентификатор запроса. Обнови страницу."), 400
     if not os.environ.get("OPENAI_API_KEY"):
         return jsonify(error="В сервисе ещё не задан OPENAI_API_KEY."), 500
     try:
-        with tempfile.TemporaryDirectory() as temp:
-            audio = download_audio(url, Path(temp))
-            transcript = transcribe(audio, Path(temp))
-            result = make_brief(transcript, title_from_url(url))
-        return jsonify(summary_html=render_brief_markdown(result))
-    except Exception as error:  # return a readable operational error, never a stack trace
-        return jsonify(error=str(error)), 502
+        state = jobs.start(job_id, url.strip())
+        return jsonify(state), 202
+    except JobBusy:
+        return jsonify(error="Другой выпуск уже обрабатывается. Дождись его завершения."), 409
+    except JobConflict:
+        return jsonify(error="Этот запрос уже связан с другой ссылкой."), 409
+
+
+@app.get("/api/brief/<job_id>")
+def brief_status(job_id):
+    state = jobs.get(job_id)
+    if state is None:
+        return jsonify(error="Разбор не найден. Возможно, бесплатный сервер перезапустился."), 404
+    response = jsonify(state)
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @app.post("/api/export/docx")

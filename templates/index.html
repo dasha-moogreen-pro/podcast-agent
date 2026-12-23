@@ -31,22 +31,91 @@
 </main>
 <script>
   const q = selector => document.querySelector(selector);
-  q('#go').onclick = async () => {
-    const button = q('#go'), status = q('#status'), result = q('#result'), exports = q('#export-actions');
+  const STORAGE = 'podcast-brief-v4';
+  const button = q('#go'), status = q('#status'), result = q('#result'), exports = q('#export-actions');
+  let active = null;
+  let polling = false;
+  function remember(value) {
+    try { localStorage.setItem(STORAGE, JSON.stringify(value)); } catch (_) {}
+  }
+  function showResult(html) {
+    result.innerHTML = html;
+    result.style.display = 'block';
+    exports.style.display = 'flex';
+    status.textContent = 'Готово.';
+    button.disabled = false;
+  }
+  async function poll(job, initialDelay = 0) {
+    if (polling) return;
+    polling = true;
     button.disabled = true;
-    status.textContent = 'Получаю аудио и расшифровываю — это может занять несколько минут.';
+    let delay = initialDelay;
+    try {
+      while (active && active.job_id === job.job_id) {
+        if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+        delay = 5000;
+        try {
+          const response = await fetch('/api/brief/' + job.job_id, {cache:'no-store'});
+          if (response.status === 404) {
+            remember(null); active = null;
+            status.textContent = 'Разбор не найден. Возможно, бесплатный сервер перезапустился. Можно начать заново.';
+            return;
+          }
+          if (!response.ok) throw Error('HTTP ' + response.status);
+          const data = await response.json();
+          if (data.state === 'complete') {
+            remember({...job, summary_html:data.summary_html});
+            active = null; showResult(data.summary_html); return;
+          }
+          if (data.state === 'failed') {
+            remember(null); active = null;
+            status.textContent = 'Ошибка: ' + data.message;
+            return;
+          }
+          status.textContent = data.message + ' Можно обновить страницу: я продолжу проверять этот разбор.';
+        } catch (_) {
+          status.textContent = 'Связь прервалась. Проверяю тот же разбор, не запускаю повторно…';
+          delay = 10000;
+        }
+      }
+    } finally { polling = false; button.disabled = false; }
+  }
+  q('#go').onclick = async () => {
+    if (active || polling) return;
+    const url = q('#url').value.trim();
+    if (!/^https?:\/\//i.test(url)) { status.textContent = 'Вставь полную публичную ссылку.'; return; }
+    const job = {url, job_id:crypto.randomUUID().replaceAll('-', '')};
+    active = job; remember(job);
+    button.disabled = true;
+    status.textContent = 'Принимаю выпуск…';
     result.style.display = 'none'; result.innerHTML = ''; exports.style.display = 'none';
     try {
-      const response = await fetch('/api/brief', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({url:q('#url').value})});
+      const response = await fetch('/api/brief', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(job)});
+      if (response.status >= 400 && response.status < 500) {
+        const data = await response.json();
+        remember(null); active = null;
+        status.textContent = 'Ошибка: ' + (data.error || 'Не удалось принять выпуск.');
+        button.disabled = false;
+        return;
+      }
+      if (!response.ok) throw Error('HTTP ' + response.status);
       const data = await response.json();
-      if (!response.ok) throw Error(data.error || 'Не удалось обработать выпуск.');
-      result.innerHTML = data.summary_html;
-      result.style.display = 'block';
-      exports.style.display = 'flex';
-      status.textContent = 'Готово.';
-    } catch (error) { status.textContent = 'Ошибка: ' + error.message; }
-    finally { button.disabled = false; }
+      status.textContent = data.message;
+      await poll(job);
+    } catch (_) {
+      // The POST may have reached the server; never repeat it automatically.
+      status.textContent = 'Связь прервалась. Проверяю, принят ли этот выпуск…';
+      await poll(job, 3000);
+    }
   };
+  try {
+    const saved = JSON.parse(localStorage.getItem(STORAGE));
+    if (saved && /^[a-f0-9]{32}$/.test(saved.job_id)) {
+      q('#url').value = saved.url || '';
+      if (saved.summary_html) showResult(saved.summary_html);
+      else { active = saved; status.textContent = 'Проверяю предыдущий разбор…'; poll(saved); }
+    }
+  } catch (_) {}
   q('#download-pdf').onclick = () => window.print();
   q('#download-docx').onclick = async () => {
     const button = q('#download-docx'), status = q('#status'), result = q('#result');
