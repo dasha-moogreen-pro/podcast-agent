@@ -18,7 +18,7 @@ from bs4 import BeautifulSoup, NavigableString, Tag
 from docx import Document
 from docx.shared import Cm, Pt
 from flask import Flask, jsonify, render_template, request, send_file
-from openai import OpenAI
+from openai import OpenAI, NotFoundError
 from yt_dlp import YoutubeDL
 from jobs import JobStore, JobBusy, JobConflict
 
@@ -255,27 +255,53 @@ def transcribe(audio_path: Path, directory: Path, progress=lambda message: None)
     client = OpenAI()
     transcript_parts = []
     parts = split_for_transcription(audio_path, directory)
+    model = "gpt-transcribe"
+    fallback_model = "gpt-4o-mini-transcribe"
+    prompt = (
+        "Русский подкаст. Важные имена и термины: Даша, MOOGREEN, "
+        "MOOGREEN PRO, ВкусВилл, Ozon, Wildberries, B2B."
+    )
     for number, part in enumerate(parts, start=1):
         progress(f"Расшифровываю часть {number} из {len(parts)}…")
         with part.open("rb") as audio:
-            result = client.audio.transcriptions.create(
-                model="gpt-transcribe", file=audio, language="ru",
-                prompt=(
-                    "Русский подкаст. Важные имена и термины: Даша, MOOGREEN, "
-                    "MOOGREEN PRO, ВкусВилл, Ozon, Wildberries, B2B."
-                ),
-            )
+            try:
+                result = client.audio.transcriptions.create(
+                    model=model, file=audio, language="ru", prompt=prompt,
+                )
+            except NotFoundError:
+                if model == fallback_model:
+                    raise RuntimeError("Резервная модель расшифровки недоступна для этого API-ключа.")
+                app.logger.warning("Transcription model unavailable (404); using fallback")
+                model = fallback_model
+                audio.seek(0)
+                try:
+                    result = client.audio.transcriptions.create(
+                        model=model, file=audio, language="ru", prompt=prompt,
+                    )
+                except NotFoundError:
+                    raise RuntimeError("Основная и резервная модели расшифровки недоступны для этого API-ключа.")
         transcript_parts.append(f"[Часть {number}]\n{result.text}")
     return "\n\n".join(transcript_parts)
 
 
 def make_brief(transcript: str, title: str) -> str:
     client = OpenAI()
-    response = client.responses.create(
-        model=os.environ.get("SUMMARY_MODEL", "gpt-5-mini"),
+    model = os.environ.get("SUMMARY_MODEL", "gpt-5-mini")
+    fallback_model = "gpt-4.1-mini"
+    params = dict(
         instructions=SUMMARY_PROMPT,
         input=f"Название выпуска: {title}\n\nРасшифровка:\n{transcript}",
     )
+    try:
+        response = client.responses.create(model=model, **params)
+    except NotFoundError:
+        if model == fallback_model:
+            raise RuntimeError("Резервная модель анализа недоступна для этого API-ключа.")
+        app.logger.warning("Summary model unavailable (404); using fallback")
+        try:
+            response = client.responses.create(model=fallback_model, **params)
+        except NotFoundError:
+            raise RuntimeError("Основная и резервная модели анализа недоступны для этого API-ключа.")
     return response.output_text
 
 
